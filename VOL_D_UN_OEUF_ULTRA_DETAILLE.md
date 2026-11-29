@@ -1,6 +1,6 @@
 # Vol d’un œuf — fonctionnement complet et contrôleurs impliqués
 
-Ce document décrit le vol d’un œuf de zone dans **Steal An Egg**, depuis sa détection dans le monde jusqu’à sa confirmation dans l’inventaire du joueur. Il couvre le comportement natif observé dans Roblox Studio et l’orchestration utilisée par `SEA_V2/Scripts/GameplayEngine.lua`.
+Ce document décrit exclusivement le fonctionnement natif du vol d’un œuf de zone dans **Steal An Egg**, depuis sa réplication dans le monde jusqu’à son attribution dans l’inventaire du joueur.
 
 > **Limite importante de l’analyse** — les scripts serveur qui traitent les `RemoteFunction` et `RemoteEvent` ne figurent pas dans la copie client inspectée. Le contrat réseau, les données envoyées et les réponses observables sont certains. En revanche, les contrôles internes exacts du serveur ne doivent pas être inventés. Ils sont donc signalés comme « validation serveur non visible ».
 
@@ -10,13 +10,13 @@ Ce document décrit le vol d’un œuf de zone dans **Steal An Egg**, depuis sa 
 Œuf Slot/Dropped détecté
         │
         ▼
-Sélection selon les règles SEA (rareté, revenu, cible manuelle…)
+Interaction du joueur avec le prompt natif `Steal`
         │
         ▼
 Sortie de la zone sûre et franchissement de SeparationLine
         │
         ▼
-Approche physique de BottomCFrame à 8 studs maximum
+Validation locale du prompt à 8 studs maximum
         │
         ▼
 EggState.CarryFieldEgg(uid, firstAreaSlotKey)
@@ -57,10 +57,10 @@ EggWorld.AskFieldEggCarry
           vérification UID dans EggState/Save/Tool
                             │
                             ▼
-                    vol SEA confirmé
+                    œuf attribué au joueur
 ```
 
-Le prompt visuel `Steal` n’est pas simulé par SEA. SEA appelle directement la même fonction native que le prompt : `EggState.CarryFieldEgg`. Cette fonction reste soumise à la validation du serveur.
+Le prompt visuel `Steal` appelle `EggState.CarryFieldEgg`. Cette fonction transmet la demande au serveur, qui conserve l’autorité sur le port et l’attribution de l’œuf.
 
 ## 2. Contrôleurs et modules concernés
 
@@ -80,7 +80,6 @@ Le prompt visuel `Steal` n’est pas simulé par SEA. SEA appelle directement la
 | `ReplicatedStorage.Shared.Modules.GuardAreas.GuardComponent` | Machine d’états visuelle de la garde : sommeil, réveil, poursuite, récupération, retour. |
 | `ReplicatedStorage.Shared.Util.WalkSpeedGovernor` | Calcule et applique la vitesse finale du joueur à `Humanoid.WalkSpeed`. |
 | `ReplicatedStorage.Client.SpeedPowerProjection` | Projette la puissance de vitesse sauvegardée/affichée ; elle alimente la vitesse normale, pas l’autorité de vol. |
-| `SEA_V2/Scripts/GameplayEngine.lua` | Sélection, déplacement, demande de port, récupération après chute et confirmation robuste. |
 
 ## 3. Contrat de données d’un œuf de zone
 
@@ -94,7 +93,7 @@ Le type `AreaEggRecord` contient notamment :
 | `AssetCategory` | Animal/œuf rendu et utilisé pour les informations de rareté/revenu. |
 | `AssetScale`, `AssetEyeColor`, `AssetColorSeed`, `AssetColorIndex` | Paramètres visuels. |
 | `Mutations`, `BaseMutation`, `HasParasite` | Mutations natives du contenu. |
-| `BottomCFrame` | Position de référence au sol, utilisée par SEA pour l’approche. |
+| `BottomCFrame` | Position de référence au sol utilisée pour le rendu, le prompt et les contrôles spatiaux. |
 | `BoundsCFrame`, `BoundsSize` | Volume de l’œuf. |
 | `State` | État courant : `Slot`, `Carried`, `Dropped`, `GuardCarried` ou `Claimed`. |
 | `CarrierUserId` | Utilisateur qui le porte lorsque l’état le permet. |
@@ -117,32 +116,13 @@ Claimed      : œuf attribué ; il n’est plus une cible de terrain.
 
 Ces raisons ne confirment jamais un vol réussi. Elles expliquent uniquement pourquoi le port a été interrompu.
 
-## 4. Détection et sélection par SEA
+## 4. Réplication et affichage natifs des œufs
 
-SEA lit les records avec `EggState.ReadFieldEggs()`/`ReadFieldEgg(uid)`. Seuls les records encore exploitables sont retenus. Une cible conserve son `Uid` : son modèle, sa position et même son état peuvent changer pendant le trajet, mais l’identité recherchée ne change pas.
+`EggState` maintient un cache indexé par `Uid`. `AreaEggsController` lit ce cache, crée les rendus locaux sous `Workspace.AreaEggSlotsClient` et actualise chaque œuf à la réception des événements réseau.
 
-Une fois la cible choisie, SEA crée un contexte de cycle contenant notamment :
+Le contrôleur affiche un œuf lorsque son record est dans un état visible, principalement `Slot` ou `Dropped`. Il retire ou remplace ce rendu lors de `FieldEggGone`, `FieldEggShifted`, `FieldEggBatchShifted` et `CarryChanged`.
 
-```lua
-local contexte = {
-    uid = record.Uid,
-    categorie = record.AssetCategory,
-    phase = "SELECTED",
-    portVu = false,
-    demandeAcceptee = false,
-    perteDuPortA = nil,
-    surveillerReapparition = false,
-}
-```
-
-Les phases principales sont :
-
-1. `SELECTED` — cible validée.
-2. `APPROACH` — déplacement physique vers `BottomCFrame`.
-3. `CARRY_PENDING` — demande envoyée, attente de l’état autoritaire.
-4. `RETURN` — retour vers la zone sûre avec l’œuf.
-5. `CONFIRM_CLAIM` — contrôle de la présence réelle dans l’inventaire.
-6. `FOLLOW` — autre joueur porte momentanément l’œuf ciblé ; SEA suit la situation au lieu de confondre cet œuf avec un autre.
+L’`Uid` est l’identité stable du record. Le modèle visible peut être recréé, déplacé ou retiré sans que l’identité réseau de l’œuf change.
 
 ## 5. Entrée dans la zone de gameplay
 
@@ -169,22 +149,22 @@ L’entrée locale est considérée valide lorsque :
 - il ne se trouve pas dans un objet marqué avec le tag de zone sûre ;
 - le personnage et son `HumanoidRootPart` existent.
 
-SEA vérifie ces conditions avant chaque demande de port. Arriver visuellement près de l’œuf ne suffit donc pas.
+`AreaEggsController` utilise ces conditions pour activer ou désactiver le prompt. Arriver visuellement près de l’œuf ne suffit donc pas.
 
 ### 5.3 Pause Red Light / Green Light
 
-Pendant tout déplacement en zone de vol, SEA observe les attributs du `Workspace` :
+L’événement natif Red Light / Green Light expose notamment les attributs suivants sur `Workspace` :
 
 ```lua
 if workspace:GetAttribute("RLGL_Giant") ~= nil
 and workspace:GetAttribute("RLGL_Light") == "Red" then
-    -- Arrêter temporairement le déplacement sans abandonner la cible.
+    -- Le contrôleur natif impose la phase rouge au gameplay concerné.
 end
 ```
 
-Cette règle s’applique même si l’œuf actuellement visible n’intéresse pas SEA : c’est le déplacement du joueur qui est contrôlé.
+Ces attributs décrivent l’état général de l’événement, indépendamment d’un œuf précis.
 
-## 6. Approche physique de l’œuf
+## 6. Conditions spatiales du prompt
 
 Le prompt natif possède les propriétés suivantes :
 
@@ -198,19 +178,9 @@ RequiresLineOfSight   = false
 Style                 = Custom
 ```
 
-SEA respecte la limite importante de **8 studs** avant l’appel natif. Il utilise `Humanoid:MoveTo`, rafraîchit la position de la cible et freine l’inertie à l’approche. Une fin de `MoveTo` avec `reached == false` n’est jamais traitée comme une arrivée.
+Roblox rend le prompt utilisable lorsque le joueur se trouve dans `MaxActivationDistance`, soit **8 studs**, que le prompt est activé et que les conditions de zone sont remplies. `RequiresLineOfSight = false` signifie qu’aucune ligne de vue directe n’est exigée par le prompt lui-même.
 
-Paramètres actuels de l’orchestration :
-
-```text
-rafraîchissement du déplacement  : 0,10 s
-rafraîchissement cible lointaine : 4 s
-distance de demande              : 8 studs
-rayon d’arrivée précise          : 3 studs
-analyse générale                 : 0,25 s
-```
-
-## 7. Le prompt natif et l’appel direct utilisé par SEA
+## 7. Le prompt natif et son callback
 
 Le callback natif du prompt réalise essentiellement ceci :
 
@@ -233,7 +203,7 @@ local function quandLeJoueurDeclencheLePrompt(recordOeuf)
 end
 ```
 
-SEA appelle directement `EggState.CarryFieldEgg(uid, slotKey)` après avoir reproduit les contrôles de zone et de distance. Il n’utilise ni clic écran ni `fireproximityprompt` pour ce vol.
+Après déclenchement du `ProximityPrompt` par le joueur local, le callback appelle `EggState.CarryFieldEgg(uid, slotKey)`.
 
 ### Clé de nid de première zone
 
@@ -257,7 +227,7 @@ local reponse = EggWorld.AskFieldEggCarry:InvokeServer({
 })
 ```
 
-Le retour est normalisé en un résultat du type « accepté/refusé + raison ». SEA enveloppe l’appel dans `pcall`, effectue jusqu’à cinq tentatives et attend environ `0,15 s` entre les tentatives rapides.
+Le retour est normalisé en un résultat du type « accepté/refusé + raison » par `EggState`.
 
 Contrôles refaits juste avant l’appel :
 
@@ -267,7 +237,7 @@ Contrôles refaits juste avant l’appel :
 - la distance 3D jusqu’à la position vivante est au plus 8 studs ;
 - la clé de première zone est présente si elle est requise.
 
-> Il n’existe donc **aucun `FireServer` de SEA pour « déclarer l’œuf volé »**. La demande de prise passe par `AskFieldEggCarry:InvokeServer`. Le serveur décide ensuite si le port est valide.
+> La prise normale ne passe pas par un `FireServer`. Elle utilise `AskFieldEggCarry:InvokeServer`. Le serveur décide ensuite si le port est valide.
 
 ## 9. Comment le port est déclaré au client
 
@@ -295,7 +265,7 @@ Le `carryState` contient :
 | `GuardDisabled` | Indique que la présentation de garde peut être neutralisée. |
 | `SpeedMultiplier` | Multiplicateur de vitesse de port fourni par l’état autoritaire. |
 
-SEA ne considère pas le simple retour de `InvokeServer` comme une preuve finale. Il attend que `CarryChanged.IsCarrying == true` **et que l’UID reçu soit l’UID demandé**.
+Le retour de `InvokeServer` n’est pas l’état de port répliqué. Le port observable par les contrôleurs commence lorsque `FieldEggCarry` met à jour `EggState` et déclenche `CarryChanged`.
 
 ## 10. Contrôleur de vitesse du joueur
 
@@ -403,7 +373,7 @@ local function synchroniserVitesseAvecOeuf(etatPort, gouverneur)
 end
 ```
 
-Cette réécriture explique le contrat ; elle ne prétend pas remplacer un branchement serveur absent de la copie client. SEA, de son côté, utilise le déplacement physique du `Humanoid` et ne modifie pas directement `Humanoid.WalkSpeed` pour contourner la règle de port.
+Cette réécriture explique le contrat sans prétendre remplacer le branchement serveur absent de la copie client.
 
 ## 11. Effets de course de retour
 
@@ -521,39 +491,23 @@ GuardPatrol.ForestHandoff:FireServer({
 })
 ```
 
-Ces événements décrivent l’interaction de la garde. Ils ne doivent jamais être envoyés par SEA pour prétendre qu’un vol a réussi.
+Ces événements décrivent uniquement l’interaction native de la garde. Ils n’attribuent pas l’œuf au joueur.
 
 Le résultat autoritaire d’un coup de garde revient par les changements `EggWorld` : l’œuf peut devenir `Dropped`, `GuardCarried` ou réapparaître dans son nid. Le détail de la validation serveur de `ForestStrike` n’est pas visible côté client.
 
-## 13. Course de retour et récupération après incident
+## 13. Course de retour et perte du port
 
-Une fois le port confirmé, SEA se dirige vers le centre de `Workspace.World.Areas.StartArea`. Le déplacement de la zone de vol reste un `Humanoid:MoveTo` physique.
+Une fois `CarryChanged(IsCarrying = true)` reçu, le joueur contrôle normalement son personnage et doit revenir du côté sûr de `SeparationLine`. Le jeu applique en parallèle les effets de course, la règle de vitesse associée au port et la poursuite de la garde.
 
-Pendant ce retour, SEA surveille simultanément :
+Les contrôleurs natifs réagissent aux événements suivants :
 
-- `CarryChanged` — port conservé ou perdu ;
-- `FieldShifted` — nouvel état/position du même UID ;
-- `FieldGone` — retrait du terrain ;
+- `CarryChanged` — début ou fin du port ;
+- `FieldShifted` — nouvel état ou nouvelle position du record ;
+- `FieldGone` — retrait du record du terrain ;
 - `FieldClaimed` — verdict de réclamation ;
 - `OwnerRefreshed` — inventaire propriétaire mis à jour.
 
-Si le port disparaît avant la zone sûre :
-
-1. SEA mémorise l’instant de perte ;
-2. il cherche **le même UID**, pas simplement un œuf de même catégorie ;
-3. s’il est `Dropped`, il revient le récupérer ;
-4. s’il est porté par un autre joueur, il peut suivre ce porteur ;
-5. si l’œuf réapparaît au nid, il relance l’approche ;
-6. si aucune progression n’est observée avant le délai, la cible passe temporairement en cooldown.
-
-Délais actuels importants :
-
-```text
-requête/attente de prise : 10 s
-confirmation du claim   : 12 s
-absence de mouvement    : 10 s
-cooldown cible échouée  : 10 s
-```
+Si le joueur est frappé, meurt, quitte, demande un lâcher ou sort des limites, le serveur peut interrompre le port avec l’une des raisons définies dans `AreaEggDropReason`. Le record peut alors passer à `Dropped`, `GuardCarried` ou revenir à `Slot`. Les contrôleurs locaux ne choisissent pas ce résultat : ils affichent l’état envoyé par le serveur.
 
 ## 14. Comment l’œuf devient réellement « volé »
 
@@ -564,13 +518,13 @@ Le client ne possède aucune fonction locale qui décrète définitivement « ce
 3. le serveur retire le port ;
 4. le serveur envoie `FieldEggRedeemVerdict` et/ou met à jour les œufs du propriétaire avec `OwnerShifted` ;
 5. `EggState` déclenche `FieldClaimed` et `OwnerRefreshed` ;
-6. SEA vérifie l’inventaire réel.
+6. `EggState` actualise son cache d’œufs possédés et les contrôleurs d’interface présentent le résultat.
 
-`FieldEggRedeemVerdict` contient les informations de présentation (`AssetCategory`, nom, rareté, couleur, position), mais pas nécessairement l’UID. C’est pourquoi SEA ne se contente pas du toast « You stole an EGG! ».
+`FieldEggRedeemVerdict` contient les informations de présentation (`AssetCategory`, nom, rareté, couleur, position), mais pas nécessairement l’UID. Il sert notamment au toast et aux effets de réussite.
 
-### Preuve principale utilisée par SEA
+### État propriétaire observable côté client
 
-Le succès est confirmé si l’UID exact apparaît dans au moins une source autoritaire locale :
+Après `OwnerShifted`, le client peut retrouver l’UID attribué dans :
 
 ```lua
 EggState.ReadOwnedEgg(localUserId, uid)
@@ -578,15 +532,7 @@ Save.Peek().EggInventory[uid]
 un Tool d’œuf possédant ce même UID
 ```
 
-### Repli secondaire
-
-Si le verdict ne transporte pas l’UID, SEA peut accepter la combinaison suivante :
-
-- `FieldClaimed` a bien été observé ;
-- un nouvel UID est apparu dans l’inventaire depuis le début du cycle ;
-- sa `AssetCategory` correspond à la cible.
-
-Ce repli n’est utilisé qu’après la preuve événementielle, afin d’éviter de confondre un ancien œuf de même catégorie avec le vol courant.
+Le verdict visuel et la mise à jour propriétaire sont deux messages distincts : le premier présente la réussite, le second synchronise la possession.
 
 ## 15. Inventaire complet des appels réseau du parcours
 
@@ -596,7 +542,7 @@ Ce repli n’est utilisé qu’après la preuve événementielle, afin d’évit
 |---|---|---|
 | `EggWorld.AskFieldEggSnapshot` | aucune | Synchroniser l’ensemble des œufs de terrain. |
 | `EggWorld.AskFieldEggCarry` | `{Uid, FirstAreaSlotKey?}` | Demander de porter l’œuf. Appel central du vol. |
-| `EggWorld.AskFieldEggDrop` | `{Reason}` | Demander volontairement de lâcher l’œuf. SEA ne l’utilise pas pour réussir le vol. |
+| `EggWorld.AskFieldEggDrop` | `{Reason}` | Demander volontairement de lâcher l’œuf. |
 | `GuardPatrol.AskEnabled` | aucune | Lire l’état actif des gardes. |
 
 ### Événements reçus par le client
@@ -628,7 +574,6 @@ Le dossier `EggWorld` contient aussi `AskDoffTool`, `AskEggRecord`, `AskFieldEgg
 | Objet | Propriété/attribut | Auteur | Pourquoi |
 |---|---|---|---|
 | `Humanoid` joueur | `WalkSpeed` | `WalkSpeedGovernor` | Appliquer vitesse de base, bonus, malus, override et cap. |
-| `Humanoid` joueur | cible de `MoveTo` | SEA | Approche et retour physiques. |
 | `Humanoid` joueur | outils équipés | `CarryRunBackEffects` | `UnequipTools()` à la prise. |
 | UI locale | visibilité | `HiddenUIHandler` | Présentation de course avec l’œuf. |
 | garde | `GuardState` | `GuardComponent` | Sommeil/réveil/poursuite/récupération/retour. |
@@ -637,9 +582,9 @@ Le dossier `EggWorld` contient aussi `AskDoffTool`, `AskEggRecord`, `AskFieldEgg
 | racine garde | `Anchored`, vitesse physique | `GuardComponent` | Transitions et récupération. |
 | clone visuel garde | `LocalTransparencyModifier`, `CanCollide`, `CanQuery`, `CanTouch` | `ForestGuardRuntime` | Remplacer/masquer la présentation locale authored sans changer l’autorité serveur. |
 | effets de garde | `Enabled` des ParticleEmitter/Beam/Trail/BillboardGui | `ForestGuardRuntime` | Présentation locale. |
-| `Workspace` | lecture de `RLGL_Giant`, `RLGL_Light` | SEA | Pause de mouvement au feu rouge ; aucune écriture. |
+| `Workspace` | `RLGL_Giant`, `RLGL_Light` | contrôleur Red Light / Green Light | Publier l’état global de l’événement. |
 
-SEA ne modifie pas le record de l’œuf pour le faire passer artificiellement à `Carried` ou `Claimed`. Ces états viennent du serveur.
+Les changements de record vers `Carried`, `Dropped`, `GuardCarried` ou `Claimed` viennent du serveur.
 
 ## 17. Réécriture pédagogique des contrôleurs
 
@@ -709,79 +654,44 @@ end)
 return EtatOeufsClient
 ```
 
-### 17.2 `OrchestrateurVolSEA` — logique complète simplifiée
+### 17.2 `ControleurOeufsDeZone` — création et callback du prompt
 
 ```lua
-local function volerUnOeuf(recordInitial)
-    local uid = recordInitial.Uid
-    local categorie = recordInitial.AssetCategory
+local function creerPromptDeVol(record, parentDuPrompt)
+    local prompt = Instance.new("ProximityPrompt")
+    prompt.Name = "CarryAreaEgg"
+    prompt.ActionText = "Steal"
+    prompt.ObjectText = "Egg"
+    prompt.MaxActivationDistance = 8
+    prompt.HoldDuration = workspace:GetAttribute("FastEggPickupTime") and 0.25 or 1.2
+    prompt.RequiresLineOfSight = false
+    prompt.Style = Enum.ProximityPromptStyle.Custom
+    prompt.Parent = parentDuPrompt
 
-    -- 1. Quitter proprement la zone sûre.
-    sortirDuTapisSiNecessaire()
-    marcherJusquaLaLigneDeSeparation()
-    franchirLaLigneVersLaZoneDeVol()
+    -- L’activation dépend de la position du joueur, des barrières de zone,
+    -- de son état de piège et de l’état courant du record.
+    mettreAJourActivationDuPrompt(prompt, record)
 
-    -- 2. Réapprocher la position vivante de l’UID.
-    while true do
-        attendreSiFeuRouge()
-
-        local record = EggState.ReadFieldEgg(uid)
-        if not record then
-            return false, "L’œuf n’existe plus sur le terrain"
+    prompt.Triggered:Connect(function(joueur)
+        if joueur ~= Players.LocalPlayer then
+            return
         end
 
-        if record.State ~= "Slot" and record.State ~= "Dropped" then
-            break
+        -- Un consommable de mutation équipé bloque cette interaction native.
+        if outilEquipeEstUnConsommableDeMutation() then
+            return
         end
 
-        local distance = distance3D(racineJoueur.Position, record.BottomCFrame.Position)
-        if distance <= 8 and joueurDansZoneGameplay() then
-            break
+        local cleNid = nil
+        if IdentiteNids.RessembleAUnUidDePremiereZone(record.Uid) then
+            cleNid = IdentiteNids.FormerCle(record.AreaId, record.NestId)
         end
 
-        deplacerPhysiquementVers(record.BottomCFrame.Position)
-    end
-
-    -- 3. Appeler exactement la fonction native du prompt.
-    local cleNid = calculerCleNidSiPremiereZone(uid)
-    local accepte, raison = EggState.CarryFieldEgg(uid, cleNid)
-    if not accepte then
-        return false, raison
-    end
-
-    -- 4. Ne pas confondre réponse réseau et port effectivement répliqué.
-    local portConfirme = attendreEvenement(function()
-        local port = EggState.ReadCarryState()
-        return port.IsCarrying and port.Uid == uid
-    end, 10)
-
-    if not portConfirme then
-        return false, "Port non confirmé par FieldEggCarry"
-    end
-
-    -- 5. Retour physique ; surveiller chute, garde ou autre porteur.
-    while not positionDansZoneSure(racineJoueur.Position) do
-        attendreSiFeuRouge()
-        local port = EggState.ReadCarryState()
-
-        if port.IsCarrying and port.Uid == uid then
-            deplacerPhysiquementVers(centreStartArea())
-        else
-            local etat = retrouverMemeUid(uid)
-            if etat == "Dropped" or etat == "Slot" then
-                return volerUnOeuf(EggState.ReadFieldEgg(uid))
-            elseif etat == "CarriedByOther" then
-                suivreAutrePorteur(uid)
-            else
-                attendreReapparitionOuClaim(uid)
-            end
-        end
-    end
-
-    -- 6. Le vol n’est réussi que si l’inventaire le prouve.
-    return attendreJusqua(12, function()
-        return uidExisteDansInventaire(uid, categorie)
+        -- Le serveur conserve l’autorité sur l’acceptation du port.
+        EtatOeufsClient.DemanderDePorter(record.Uid, cleNid)
     end)
+
+    return prompt
 end
 ```
 
@@ -886,17 +796,17 @@ end
 | Le joueur arrive mais la demande est refusée | Distance réellement > 8, mauvais côté de `SeparationLine`, état plus `Slot/Dropped`, clé de nid incorrecte. |
 | `InvokeServer` répond mais aucun œuf n’est porté | Attendre `FieldEggCarry` ; vérifier que `CarryChanged.Uid` correspond exactement. |
 | Le joueur perd l’œuf en route | Lire la raison implicite : garde, slap, mort, rewind, hors limites ; rechercher le même UID. |
-| Le toast apparaît mais SEA ne confirme pas | Vérifier `OwnerShifted`, `ReadOwnedEgg`, `Save.EggInventory` et Tool UID. Le toast seul n’est pas une preuve. |
+| Le toast apparaît mais l’inventaire ne change pas | Vérifier `OwnerShifted`, `ReadOwnedEgg`, `Save.EggInventory` et le Tool UID. Le toast et la synchronisation propriétaire sont distincts. |
 | Le joueur court à une vitesse inattendue | Inspecter `WalkSpeedGovernor`: base, modifiers, overrides, caps et source liée au port. |
 | La garde ne poursuit pas | Vérifier `AreaId`, `CarrierUserId`, UID, `GuardState`, activation `GuardPatrol` et côté de la ligne. |
-| Le mouvement s’arrête sans raison | Vérifier `RLGL_Light == "Red"`, verrou global SEA, disparition du Humanoid ou annulation de tâche prioritaire. |
+| Le mouvement s’arrête sans raison | Vérifier `RLGL_Light == "Red"`, l’existence du `Humanoid`, les effets de contrôle et l’état du personnage. |
 
-## 19. Invariants à conserver dans toute réécriture
+## 19. Invariants du fonctionnement natif
 
 1. Toujours suivre l’UID, jamais seulement le nom ou la catégorie.
 2. Ne demander le port qu’à 8 studs maximum et dans la zone gameplay.
 3. Utiliser `AskFieldEggCarry:InvokeServer`, pas un faux événement de succès.
-4. Attendre `CarryChanged` avec le bon UID avant le retour.
+4. Considérer `CarryChanged` comme la notification répliquée du port effectif.
 5. Ne jamais écrire localement `State = "Claimed"`.
 6. Confirmer par l’inventaire propriétaire après le franchissement sûr.
 7. Nettoyer les effets et les règles de vitesse lorsque le port s’arrête.
@@ -906,4 +816,4 @@ end
 
 ## 20. Conclusion
 
-Un vol réussi n’est pas « un clic sur un prompt ». C’est une transaction autoritaire en plusieurs étapes : position valide, demande de port, réplication du bon UID, course sous contraintes de vitesse et de garde, franchissement vers la zone sûre, verdict serveur, puis apparition réelle dans l’inventaire. SEA reproduit l’entrée native du prompt tout en ajoutant une machine d’états robuste pour les déplacements, les pertes de port et la confirmation finale.
+Un vol réussi n’est pas seulement un clic sur un prompt. C’est une transaction autoritaire en plusieurs étapes : position valide, demande de port, réplication du bon UID, course sous contraintes de vitesse et de garde, franchissement vers la zone sûre, verdict serveur, puis apparition réelle dans l’inventaire.
